@@ -88,11 +88,15 @@ with tempfile.TemporaryDirectory(prefix='heartshop-standalone-') as temp:
     runner.write_text('''<?php
 $_SERVER['DOCUMENT_ROOT']=$argv[1].'/public';require $argv[1].'/public/heartshop/api/lib.php';
 $input=['qty'=>1,'name'=>'Test Buyer','email'=>'buyer@example.invalid','recipient'=>'Ania','terms'=>true,'invoice'=>false,'phone'=>'500600700','delivery'=>'kurier','street'=>'Test 1','postcode'=>'00-001','city'=>'Test'];
-$calls=0;$lost=($argv[3]??'')==='lost';$now=time()+(int)($argv[4]??0);
+$calls=0;$lost=($argv[3]??'')==='lost';$pay=($argv[3]??'')==='pay';$now=time()+(int)($argv[4]??0);
 // 'lost': the create request never reaches PAYMOVE, leaving the order uncertain.
-$provider=function($id)use(&$calls,$lost){$calls++;if($lost)throw new PaymoveFailure('network',0,7);return 'https://checkout.paymove.io/fixture/'.$id;};
-try { $result=prepareCheckout($input,str_repeat($argv[2],32),$provider,$now);echo json_encode(['calls'=>$calls,'order'=>findOrder($result['orderId'])]); }
-catch(CheckoutProblem $e){echo json_encode(['calls'=>$calls,'error'=>$e->reason,'orderId'=>$e->orderId]);}
+// 'pay': production pricing answers with a PAY link instead of a Checkout link.
+$provider=function($id)use(&$calls,$lost,$pay){$calls++;if($lost)throw new PaymoveFailure('network',0,7);
+    return $pay ? 'https://pay.paymove.io/fixture/Ab12345678' : 'https://checkout.paymove.io/fixture/'.$id;};
+$hosts=array_map('validPaymentUrl',['pay'=>'https://pay.paymove.io/fixture/Ab12345678','checkout'=>'https://checkout.paymove.io/fixture',
+    'sandboxPay'=>'https://pay.sandbox.paymove.io/fixture/Ab12345678','sandboxCheckout'=>'https://checkout.sandbox.paymove.io/fixture']);
+try { $result=prepareCheckout($input,str_repeat($argv[2],32),$provider,$now);echo json_encode(['calls'=>$calls,'order'=>findOrder($result['orderId']),'result'=>$result,'hosts'=>$hosts]); }
+catch(CheckoutProblem $e){echo json_encode(['calls'=>$calls,'error'=>$e->reason,'orderId'=>$e->orderId,'hosts'=>$hosts]);}
 ''')
     penv=dict(os.environ,HEARTSHOP_ENV_FILE=str(env));penv.pop('HEARTSHOP_ORIGIN',None)
     def production(key,mode='',later=0):return json.loads(subprocess.check_output(['php',str(runner),str(repo),key,mode,str(later)],env=penv,stderr=subprocess.DEVNULL))
@@ -106,6 +110,11 @@ catch(CheckoutProblem $e){echo json_encode(['calls'=>$calls,'error'=>$e->reason,
     a=production('f');assert a['calls']==1 and a['order']['data']['snapshot']['demo'] is False and a['order']['data']['snapshot']['test_payment'] is False
     assert a['order']['offer_type']==typ
     print('PASS production gates: default denied, each independent gate denied, configured real offer accepted with stub provider')
+    # Production pricing may answer with a PAY link. It must reach the buyer, not hold the order as uncertain.
+    pa=production('6','pay');assert pa['calls']==1 and pa.get('order',{}).get('payment_state')=='ready',pa
+    assert pa['result']['redirectUrl']=='https://pay.paymove.io/fixture/Ab12345678',pa
+    assert pa['hosts']=={'pay':True,'checkout':True,'sandboxPay':False,'sandboxCheckout':False},pa
+    print('PASS production PAY link accepted; production refuses sandbox hosts')
     # A recovered retry re-checks the CURRENT gates before creating a payment.
     r=production('7','lost');assert r['error']=='payment_wait' and r['calls']==1
     lost_id=r['orderId'];ready=p.read_text()
