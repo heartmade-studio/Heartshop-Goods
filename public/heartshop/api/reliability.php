@@ -43,11 +43,13 @@ function reliabilitySchema(SQLite3 $db): void {
     $db->exec('CREATE INDEX IF NOT EXISTS mail_outbox_due ON mail_outbox(status,next_attempt_at,lease_until,id)');
 }
 
+// The current time in SQL. PHP 8.2 hosts can run SQLite without the newer time and returning syntax.
+const SQL_NOW = 'CAST(strftime("%s","now") AS INTEGER)';
 // Legacy orders have no recorded redirect and use their creation time.
 const CONFIRMATION_ACTIVITY = 'max(o.created_at,coalesce(o.payment_link_served_at,o.created_at))';
 const CONFIRMATION_WINDOW = 'c.scope=json_extract(o.data,"$.snapshot.payment_scope")
-    AND '.CONFIRMATION_ACTIVITY.' >= unixepoch()-86400
-    AND c.received_at BETWEEN '.CONFIRMATION_ACTIVITY.' AND unixepoch()';
+    AND '.CONFIRMATION_ACTIVITY.' >= '.SQL_NOW.'-86400
+    AND c.received_at BETWEEN '.CONFIRMATION_ACTIVITY.' AND '.SQL_NOW;
 const CONFIRMATION_CANDIDATE = 'SELECT 1 FROM orders o JOIN signed_completions c ON '.CONFIRMATION_WINDOW.'
     WHERE o.external_id=:id AND o.status IN ("pending","canceled")
     AND (c.matched_order IS NULL OR c.matched_order=:id)';
@@ -97,17 +99,39 @@ function checkSignedCompletion(string $id, ?callable $lookup=null, bool $forDisp
         || !$order['payment_url'] || ($order['data']['snapshot']['payment_scope']??$scope)!==$scope) return;
 
     $seen=refreshPaymentObservation($order,$now,$lookup);
-    if (!$queued || ($seen['status']??null)!=='COMPLETED' || empty($seen['orderId'])) return;
-    $q=$db->prepare('UPDATE signed_completions AS c SET matched_order=:id WHERE scope=:scope AND provider_id=:provider
-        AND (matched_order IS NULL OR matched_order=:id) AND EXISTS (
-            SELECT 1 FROM orders o WHERE o.external_id=:id AND o.status IN ("pending","canceled") AND '.CONFIRMATION_WINDOW.')
-        RETURNING provider_id,price,method');
-    $q->bindValue(':scope',$scope); $q->bindValue(':provider',$seen['orderId']); $q->bindValue(':id',$id);
-    $result=$q->execute(); $signed=$result->fetchArray(SQLITE3_ASSOC); $result->finalize(); $q->close();
+    $status=$seen['status']??null;
+    if (!$queued || empty($seen['orderId'])) return;
+    // REFUNDED counts only with a stored signed refund of the same transaction.
+    if ($status!=='COMPLETED' && ($status!=='REFUNDED' || !refundRecorded($scope,$seen['orderId']))) return;
+    $signed=bindSignedCompletion($id,$scope,$seen['orderId']);
     if ($signed) {
         applyPaymentEvent(['externalId'=>$id,'orderId'=>$signed['provider_id'],'status'=>'COMPLETED',
             'price'=>$signed['price'],'paymentMethod'=>$signed['method']]);
     }
+}
+
+function refundRecorded(string $scope, string $providerId): bool {
+    $q=db()->prepare('SELECT 1 FROM refunded_transactions WHERE scope=:scope AND parent_order_id=:provider');
+    $q->bindValue(':scope',$scope); $q->bindValue(':provider',$providerId);
+    return (bool)$q->execute()->fetchArray(SQLITE3_NUM);
+}
+
+// Binds a signed completion to the order, reading and writing under one write lock.
+function bindSignedCompletion(string $id, string $scope, string $providerId): ?array {
+    $db=db(); $db->exec('BEGIN IMMEDIATE');
+    try {
+        $q=$db->prepare('SELECT c.provider_id,c.price,c.method FROM signed_completions c
+            WHERE c.scope=:scope AND c.provider_id=:provider AND (c.matched_order IS NULL OR c.matched_order=:id) AND EXISTS (
+                SELECT 1 FROM orders o WHERE o.external_id=:id AND o.status IN ("pending","canceled") AND '.CONFIRMATION_WINDOW.')');
+        $q->bindValue(':scope',$scope); $q->bindValue(':provider',$providerId); $q->bindValue(':id',$id);
+        $result=$q->execute(); $signed=$result->fetchArray(SQLITE3_ASSOC) ?: null; $result->finalize(); $q->close();
+        if ($signed) {
+            $u=$db->prepare('UPDATE signed_completions SET matched_order=:id WHERE scope=:scope AND provider_id=:provider');
+            $u->bindValue(':scope',$scope); $u->bindValue(':provider',$providerId); $u->bindValue(':id',$id); $u->execute();
+        }
+        $db->exec('COMMIT');
+        return $signed;
+    } catch (Throwable $e) { try{$db->exec('ROLLBACK');}catch(Throwable){} throw $e; }
 }
 
 function refreshPaymentObservation(array $order, int $now, ?callable $lookup): ?array {
@@ -263,9 +287,11 @@ function applyRefundEvent(array $event): array {
     if ($event['status']!=='COMPLETED' || $event['parentOrderId']==='') return ['status'=>'ignored','changed'=>false];
     $db=db(); $db->exec('BEGIN IMMEDIATE');
     try {
+        // A later completion looks for its refund under the order's frozen scope.
+        $named=$event['externalId']!=='' ? findOrder($event['externalId']) : null;
         $r=$db->prepare('INSERT OR IGNORE INTO refunded_transactions(scope,parent_order_id,refund_order_id,external_id,received_at)
             VALUES(:scope,:parent,:refund,:id,:now)');
-        $r->bindValue(':scope',paymentScope()); $r->bindValue(':parent',$event['parentOrderId']);
+        $r->bindValue(':scope',$named['data']['snapshot']['payment_scope'] ?? paymentScope()); $r->bindValue(':parent',$event['parentOrderId']);
         $r->bindValue(':refund',$event['orderId']); $r->bindValue(':id',$event['externalId']);
         $r->bindValue(':now',time(),SQLITE3_INTEGER); $r->execute();
         // A paid order is withdrawn only by a refund of its bound paying transaction, never of a
@@ -282,17 +308,26 @@ function applyRefundEvent(array $event): array {
         $res->finalize();
         if (count($ids)!==1) {
             $db->exec('COMMIT');
-            $known=$event['externalId']!=='' ? findOrder($event['externalId']) : null;
-            return ['status'=>$known['status'] ?? 'ignored','changed'=>false];
+            return ['status'=>$named['status'] ?? 'ignored','changed'=>false];
         }
         $order=findOrder($ids[0]);
-        $refund=['order_id'=>$event['orderId'],'parent_order_id'=>$event['parentOrderId'],'at'=>time()];
+        // Mail ids are never reused: everything up to this one was queued before the refund.
+        $m=$db->prepare('SELECT coalesce(max(id),0) FROM mail_outbox WHERE order_external_id=:id');
+        $m->bindValue(':id',$order['external_id']);
+        $refund=['order_id'=>$event['orderId'],'parent_order_id'=>$event['parentOrderId'],'at'=>time(),
+            'mail_before'=>(int)$m->execute()->fetchArray(SQLITE3_NUM)[0]];
         $u=$db->prepare('UPDATE orders SET status="refunded", data=json_set(data,"$.refund",json(:refund))
             WHERE external_id=:id AND status=:old');
         $u->bindValue(':refund',json_encode($refund,JSON_THROW_ON_ERROR)); $u->bindValue(':id',$order['external_id']);
         $u->bindValue(':old',$order['status']); $u->execute();
         $changed=$db->changes()===1;
-        if ($changed) foreach (refundNotices($order,$refund) as $message) queueMail($db,$order['external_id'],$message);
+        if ($changed) {
+            // Waiting payment mail is dropped. A claimed row stays: the worker records it
+            // if the transport accepts it, and drops it otherwise.
+            $d=$db->prepare('DELETE FROM mail_outbox WHERE order_external_id=:id AND status="pending"');
+            $d->bindValue(':id',$order['external_id']); $d->execute();
+            foreach (refundNotices($order,$refund) as $message) queueMail($db,$order['external_id'],$message);
+        }
         $db->exec('COMMIT');
         return ['status'=>'refunded','changed'=>$changed];
     } catch(Throwable $e) { try{$db->exec('ROLLBACK');}catch(Throwable){} throw $e; }
@@ -393,6 +428,34 @@ function voucherBuyerMail(array $order,string $first,string $list): string {
         .((cfg()['voucher_contact'] ?? '')!=='' ? "\n".cfg()['voucher_contact'] : '');
 }
 
+// Payment mail queued before a refund must not be sent or retried any more.
+function supersededByRefund(?array $order, int $mailId): bool {
+    return ($order['status']??null)==='refunded' && $mailId<=(int)($order['data']['refund']['mail_before']??0);
+}
+
+function dropClaimedMail(SQLite3 $db, int $mailId, string $token): void {
+    $d=$db->prepare('DELETE FROM mail_outbox WHERE id=:id AND status="sending" AND lease_token=:token');
+    $d->bindValue(':id',$mailId,SQLITE3_INTEGER); $d->bindValue(':token',$token); $d->execute();
+}
+
+// A rejected message is retried later unless a refund made it obsolete. Decided under the
+// write lock, so a refund cannot arrive between the check and the requeue.
+function releaseRejectedMail(SQLite3 $db, array $msg, string $token): bool {
+    $id=(int)$msg['id']; $db->exec('BEGIN IMMEDIATE');
+    try {
+        if (supersededByRefund(findOrder($msg['order_external_id']),$id)) dropClaimedMail($db,$id,$token);
+        else {
+            $delay=min(86400,30*(2 ** min(11,max(0,(int)$msg['attempts']-1))));
+            $upd=$db->prepare('UPDATE mail_outbox SET status="pending",next_attempt_at=:next,lease_token=NULL,lease_until=NULL,last_error=:err WHERE id=:id AND status="sending" AND lease_token=:token');
+            $upd->bindValue(':next',time()+$delay,SQLITE3_INTEGER); $upd->bindValue(':err','sender failed');
+            $upd->bindValue(':id',$id,SQLITE3_INTEGER); $upd->bindValue(':token',$token); $upd->execute();
+        }
+        $changed=$db->changes()===1;
+        $db->exec('COMMIT');
+        return $changed;
+    } catch(Throwable $e) { try{$db->exec('ROLLBACK');}catch(Throwable){} throw $e; }
+}
+
 function processMailQueue(?callable $sender=null,int $limit=20): array {
     $limit=max(1,min(100,$limit)); $sender ??= 'sendMail';
     $counts=['sent'=>0,'failed'=>0,'claimed'=>0]; $db=db();
@@ -407,15 +470,22 @@ function processMailQueue(?callable $sender=null,int $limit=20): array {
             $get=$db->prepare('SELECT * FROM mail_outbox WHERE id=:id AND lease_token=:token');$get->bindValue(':id',(int)$row['id'],SQLITE3_INTEGER);$get->bindValue(':token',$token);$msg=$get->execute()->fetchArray(SQLITE3_ASSOC);$db->exec('COMMIT');
         } catch(Throwable $e){try{$db->exec('ROLLBACK');}catch(Throwable){} throw $e;}
         $counts['claimed']++;
+        $mailId=(int)$msg['id'];
         try {
             $order = findOrder($msg['order_external_id']) ?? throw new RuntimeException('Missing mail order');
-            $accepted = $sender($msg['recipient'], $msg['subject'], $msg['body'], $msg['reply_to'], orderType($order['data']));
-            if ($accepted !== true) throw new RuntimeException('mail not accepted');
-            $upd=$db->prepare('UPDATE mail_outbox SET status="sent",sent_at=:now,lease_token=NULL,lease_until=NULL,last_error=NULL WHERE id=:id AND status="sending" AND lease_token=:token');$upd->bindValue(':now',time(),SQLITE3_INTEGER);$upd->bindValue(':id',(int)$msg['id'],SQLITE3_INTEGER);$upd->bindValue(':token',$token);$upd->execute(); if($db->changes()===1)$counts['sent']++;
-        } catch(Throwable $e) {
-            $attempt=(int)$msg['attempts']; $delay=min(86400,30*(2 ** min(11,max(0,$attempt-1))));
-            $upd=$db->prepare('UPDATE mail_outbox SET status="pending",next_attempt_at=:next,lease_token=NULL,lease_until=NULL,last_error=:err WHERE id=:id AND status="sending" AND lease_token=:token');$upd->bindValue(':next',time()+$delay,SQLITE3_INTEGER);$upd->bindValue(':err','sender failed');$upd->bindValue(':id',(int)$msg['id'],SQLITE3_INTEGER);$upd->bindValue(':token',$token);$upd->execute(); if($db->changes()===1)$counts['failed']++;
+            if (supersededByRefund($order,$mailId)) { dropClaimedMail($db,$mailId,$token); continue; }
+            $accepted = $sender($msg['recipient'], $msg['subject'], $msg['body'], $msg['reply_to'], orderType($order['data'])) === true;
+        } catch(Throwable) { $accepted=false; }
+        if (!$accepted) {
+            if (releaseRejectedMail($db,$msg,$token)) $counts['failed']++;
+            continue;
         }
+        // Failing to record an accepted message is not a rejection: the row keeps its lease.
+        try {
+            $upd=$db->prepare('UPDATE mail_outbox SET status="sent",sent_at=:now,lease_token=NULL,lease_until=NULL,last_error=NULL WHERE id=:id AND status="sending" AND lease_token=:token');
+            $upd->bindValue(':now',time(),SQLITE3_INTEGER); $upd->bindValue(':id',$mailId,SQLITE3_INTEGER); $upd->bindValue(':token',$token);
+            $upd->execute(); if($db->changes()===1)$counts['sent']++;
+        } catch(Throwable $e) { logError($e,'mail_record'); $counts['failed']++; }
     }
     return $counts;
 }
