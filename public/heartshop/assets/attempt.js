@@ -40,7 +40,7 @@ window.HeartshopAttempt = (() => {
       if (!orderPattern.test(orderId || '') || attempt?.key !== attemptKey) return;
       try { sessionStorage.setItem(key, JSON.stringify({ ...attempt, orderId })); } catch {}
     },
-    // Only a confirmed paid purchase ends the attempt. Cancellation may race with
+    // A paid or refunded order ends its attempt. Cancellation may race with
     // a late completion; resuming must keep the SAME Paymove externalId.
     clearFor(orderId) {
       if (orderPattern.test(orderId || '') && stored()?.orderId === orderId) this.clear();

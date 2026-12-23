@@ -389,7 +389,7 @@ test('confirming hides a previously visible resume action and polls until the or
     assert.equal(p.element('action').hidden,false);
     await scheduled.shift()();
     assert.equal(p.element('action').hidden,true);
-    assert.equal(p.element('title').textContent,lang==='pl'?'Płatność przyjęta':'Payment received');
+    assert.equal(p.element('title').textContent,lang==='pl'?'Potwierdzamy płatność':'Confirming your payment');
     assert.match(p.element('text').textContent,lang==='pl'?/potwierdzenie zamówienia/:/confirmation of your order/);
     await scheduled.shift()();
     assert.equal(scheduled.length,0);
@@ -401,7 +401,7 @@ test('a refunded order says so and stops polling',async()=>{
   p.context.fetch=async()=>({ok:true,json:async()=>({...order,status:'refunded'})});
   p.run('attempt.js');p.run('thanks.js');await new Promise(setImmediate);
   assert.equal(p.element('title').textContent,'Płatność została zwrócona');
-  assert.equal(p.element('action').hidden,true);
+  assert.equal(p.element('action').hidden,false);
   assert.equal(scheduled.length,0);
 });
 test('missing failure webhook offers a same-attempt status recheck without claiming cancellation',async()=>{

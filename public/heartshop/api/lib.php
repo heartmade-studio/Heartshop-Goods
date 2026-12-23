@@ -39,6 +39,8 @@ function secrets(): array {
     static $env = null;
     if ($env !== null) return $env;
     $values = @parse_ini_file(privatePath(), false, INI_SCANNER_RAW);
+    // A placeholder from config/env.example counts as unset, whichever key holds it.
+    if (is_array($values)) $values = array_filter($values, fn($v) => !is_string($v) || !str_starts_with($v, 'replace-with-'));
     // PAYMOVE_WEBHOOK_SECRET signs the deprecated PAYMENT subscription, which carries no type or
     // currency. Remove it once the TRANSACTION subscription is verified; one of the two is required.
     if (!is_array($values) || empty($values['PAYMOVE_API_KEY']) || empty($values['PAYMOVE_PRODUCT_ID'])

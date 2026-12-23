@@ -14,7 +14,7 @@ try {
         exit;
     }
     if ($argv[1]==='--check') {
-        // Silent while healthy: any output makes cron mail it to MAILTO. Only order numbers and ages identify pending payments.
+        // Silent while healthy: any output makes cron mail it to MAILTO. Only order numbers, counts and ages identify pending payments.
         $now=time();
         $q=db()->querySingle('SELECT COUNT(*) AS unsent, MIN(created_at) AS oldest, MAX(attempts) AS attempts FROM mail_outbox WHERE status<>\'sent\'',true);
         $problems=[];
@@ -23,14 +23,28 @@ try {
         $errors=dirname(privatePath()).'/mail-worker.err';
         clearstatcache();
         if (is_file($errors) && filesize($errors)>0 && $now-filemtime($errors)<3600) $problems[]='worker errors in the last hour (mail-worker.err)';
-        $stuck=db()->query('SELECT o.id, unixepoch()-o.created_at AS age FROM orders o
-            WHERE o.status="pending" AND o.created_at<unixepoch()-900 AND (
-                json_extract(o.data,"$.payment_observation.status")="COMPLETED" OR EXISTS (
-                    SELECT 1 FROM signed_completions c WHERE c.matched_order IS NULL AND '.CONFIRMATION_WINDOW.'))
+        // An order is listed only on its own evidence: PAYMOVE reports it completed and no
+        // signed refund of that transaction is stored.
+        $stuck=db()->query('SELECT o.id, '.SQL_NOW.'-o.created_at AS age FROM orders o
+            WHERE o.status="pending" AND o.created_at<'.SQL_NOW.'-900
+                AND json_extract(o.data,"$.payment_observation.status")="COMPLETED"
+                AND NOT EXISTS (SELECT 1 FROM refunded_transactions r
+                    WHERE r.scope=json_extract(o.data,"$.snapshot.payment_scope")
+                    AND r.parent_order_id=json_extract(o.data,"$.payment_observation.order_id"))
             ORDER BY o.created_at,o.id');
         $alert=false;
         while ($row=$stuck->fetchArray(SQLITE3_ASSOC)) {
             echo orderNumber((int)$row['id']).' pending '.intdiv((int)$row['age'],60).' min'.PHP_EOL;
+            $alert=true;
+        }
+        // A signed completion matching no order says nothing about any particular one, so it is
+        // counted on its own for a day. A refunded transaction needs nothing; a second charge stays.
+        $unmatched=db()->querySingle('SELECT COUNT(*) AS count, MIN(received_at) AS oldest FROM signed_completions c
+            WHERE c.matched_order IS NULL AND c.received_at BETWEEN '.SQL_NOW.'-86400 AND '.SQL_NOW.'-900
+                AND NOT EXISTS (SELECT 1 FROM refunded_transactions r WHERE r.scope=c.scope AND r.parent_order_id=c.provider_id)',true);
+        if ((int)$unmatched['count']>0) {
+            echo "{$unmatched['count']} signed PAYMOVE payment(s) not matched to an order, oldest "
+                .intdiv($now-(int)$unmatched['oldest'],60).' min'.PHP_EOL;
             $alert=true;
         }
         if (!$problems) exit($alert?1:0);
@@ -42,7 +56,7 @@ try {
     if (is_link($lockPath)) throw new RuntimeException('Unsafe worker lock');
     $lock=fopen($lockPath,'c');
     if (!$lock || !flock($lock,LOCK_EX|LOCK_NB)) { fwrite(STDERR,"Worker busy\n");exit(3); }
-    $due=db()->query('SELECT order_id FROM confirmation_checks WHERE next_at<=unixepoch() ORDER BY next_at, rowid LIMIT 8');
+    $due=db()->query('SELECT order_id FROM confirmation_checks WHERE next_at<='.SQL_NOW.' ORDER BY next_at, rowid LIMIT 8');
     $ids=[]; while ($row=$due->fetchArray(SQLITE3_ASSOC)) $ids[]=$row['order_id'];
     $due->finalize();
     foreach ($ids as $id) {

@@ -17,7 +17,7 @@ chmod 600 private/heartshop/.env
 php scripts/heartshop/panel-password.php
 ```
 
-Edit the private `.env` with your credentials and the generated password-hash line. PHP and CLI workers must run as the data-directory owner; database, WAL and SHM files must be 0600. The default environment path is `private/heartshop/.env` relative to the repository root. An absolute `HEARTSHOP_ENV_FILE` process variable can override it; it must remain outside the web root. Separate every merchant's user, database, secrets and email configuration.
+Edit the private `.env` with your credentials and the generated password-hash line. A value that still starts with `replace-with-` (the placeholders in `config/env.example`) is treated as unset, for every key: enter your own value or delete the line. PHP and CLI workers must run as the data-directory owner; database, WAL and SHM files must be 0600. The default environment path is `private/heartshop/.env` relative to the repository root. An absolute `HEARTSHOP_ENV_FILE` process variable can override it; it must remain outside the web root. Separate every merchant's user, database, secrets and email configuration.
 
 ## Merchant configuration
 
@@ -37,7 +37,7 @@ php scripts/heartshop/retry-mail.php --send /ABS/Heartshop-Goods/public/heartsho
 php scripts/heartshop/retry-mail.php --check /ABS/Heartshop-Goods/public/heartshop/api/lib.php
 ```
 
-After testing the configured mail transport, schedule `--send` once per minute under the same OS user as PHP. It also retries signed payment matches. Monitor `--check` for stalled mail and for orders pending more than 15 minutes whose last PAYMOVE status was `COMPLETED` or whose window contains an unmatched signed completion; it prints only order numbers and ages. Arrange external monitoring of its exit status/output and the transport. `--status` does not send but may initialize the database. No cron is installed by this project.
+After testing the configured mail transport, schedule `--send` once per minute under the same OS user as PHP. It also retries signed payment matches. Monitor `--check` for stalled mail, for orders pending more than 15 minutes whose last PAYMOVE status was `COMPLETED`, and for signed completions still matched to no order after 15 minutes (counted for 24 hours; refunded transactions are left out, a second charge of a paid order is not). It prints only order numbers, counts and ages. Arrange external monitoring of its exit status/output and the transport. `--status` does not send but may initialize the database. No cron is installed by this project.
 
 Back up SQLite using its backup API/CLI `.backup`, including a tested restore; do not copy a live WAL database file alone. Store backups outside the web root, restrict access and set retention. Protect host access/error logs because order URLs are bearer links. For updates, use an atomic release or pause checkout while replacing a mutually compatible PHP/JS release. Never overwrite newly accepted orders during rollback.
 

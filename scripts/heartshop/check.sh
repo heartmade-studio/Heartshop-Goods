@@ -9,4 +9,5 @@ php scripts/heartshop/build-storefront.php --check
 python3 tests/heartshop/indexing.py
 python3 tests/heartshop/core.py
 python3 tests/heartshop/standalone.py
+python3 tests/heartshop/payment_review.py
 git diff --check
