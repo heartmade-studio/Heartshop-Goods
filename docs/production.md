@@ -17,7 +17,7 @@ chmod 600 private/heartshop/.env
 php scripts/heartshop/panel-password.php
 ```
 
-Edit the private `.env` with your credentials and the generated password-hash line. PHP and CLI workers must run as the data-directory owner; database, WAL and SHM files must be 0600. The default environment path is `private/heartshop/.env` relative to the repository root. An absolute `HEARTSHOP_ENV_FILE` process variable can override it; it must remain outside the web root. Separate every merchant's user, database, secrets and email configuration.
+Edit the private `.env` with your credentials and the generated password-hash line. A value that still starts with `replace-with-` (the placeholders in `config/env.example`) is treated as unset, for every key: enter your own value or delete the line. PHP and CLI workers must run as the data-directory owner; database, WAL and SHM files must be 0600. The default environment path is `private/heartshop/.env` relative to the repository root. An absolute `HEARTSHOP_ENV_FILE` process variable can override it; it must remain outside the web root. Separate every merchant's user, database, secrets and email configuration.
 
 ## Merchant configuration
 

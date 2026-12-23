@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A value in the private `.env` that starts with `replace-with-` (the placeholders in `config/env.example`) is treated as unset, for every key.
 - Every PAYMOVE API request sends a User-Agent. Production PAYMOVE answers requests without one with an HTML 403 before the API sees them (sandbox does not), so every production payment creation and status check would fail and buyers would see "Sprawdzamy poprzednią próbę" with no payment window.
 - Checkout also accepts a PAYMOVE PAY link (`pay.paymove.io`) in production and opens it in the compact Checkout, as sandbox already did. Each environment still accepts only its own hosts.
 - Webhooks follow the Heartshop Vouchers contract: a TRANSACTION subscription (`PAYMOVE_TRANSACTION_SECRET`) accepts only PLN `PAYMENT` and `REFUND` events, and a completion without the merchant `externalId` is matched through the stored checkout link (`signed_completions`, retried by the mail worker, alerted by `--check`). The thank-you page shows "confirming" while PAYMOVE reports processing. The deprecated `PAYMOVE_WEBHOOK_SECRET` is optional once the TRANSACTION secret is set.
