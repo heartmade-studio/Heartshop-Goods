@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- On the thank-you page a refunded order ends its checkout attempt and shows the way back to the shop, so the buyer can check out again. While a payment is confirming, the page says it is being confirmed (PL and EN).
 - A value in the private `.env` that starts with `replace-with-` (the placeholders in `config/env.example`) is treated as unset, for every key.
 - Every PAYMOVE API request sends a User-Agent. Production PAYMOVE answers requests without one with an HTML 403 before the API sees them (sandbox does not), so every production payment creation and status check would fail and buyers would see "Sprawdzamy poprzednią próbę" with no payment window.
 - Checkout also accepts a PAYMOVE PAY link (`pay.paymove.io`) in production and opens it in the compact Checkout, as sandbox already did. Each environment still accepts only its own hosts.

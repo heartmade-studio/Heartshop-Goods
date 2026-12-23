@@ -27,7 +27,7 @@ function show(state, o = {}) {
   const badge = $("badge");
   $("action").textContent = homeAction.text;
   $("action").href = homeAction.href;
-  $("action").hidden = ["review", "slow", "confirming", "refunded"].includes(state);
+  $("action").hidden = ["review", "slow", "confirming"].includes(state);
   if (state === "paid") {
     badge.className = "badge-mark";
     badge.textContent = "✓";
@@ -56,6 +56,7 @@ function show(state, o = {}) {
     badge.textContent = "↩";
     $("title").textContent = t("thanks.refunded.title");
     $("text").textContent = t("thanks.refunded.text", { number: o.number });
+    try { HeartshopAttempt.clearFor(id); } catch {} // buying again is a new attempt
   } else if (state === "canceled") {
     badge.className = "badge-mark wait";
     badge.textContent = "!";
